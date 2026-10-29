@@ -9,50 +9,69 @@ jobs:
   ping-supabase:
     runs-on: ubuntu-latest
     steps:
-      - name: Query, Update and Verify Supabase
+      - name: Query, Update and Verify Multiple Supabases
         run: |
-          RAW_URL="${{ secrets.SUPABASE_URL }}"
-          CLEAN_URL="${RAW_URL%/}"
-          
-          echo "=================== 1. 执行写操作 (UPDATE 时间戳) ==================="
-          # 生成当前 UTC 时间 ISO 字符串 (格式: YYYY-MM-DDTHH:MM:SSZ)
+          # 定义一个包含多个数据库配置的数组 (格式: "URL|ANON_KEY|TARGET_ID")
+          # 如果是两个不同的 Supabase 项目，请分别在 GitHub Secrets 中配置两套密钥
+          TARGETS=(
+            "${{ secrets.SUPABASE_URL }};${{ secrets.SUPABASE_ANON_KEY }};260930"
+            "${{ secrets.SUPABASE_URL_2 }};${{ secrets.SUPABASE_ANON_KEY_2 }};10001"
+          )
+
           CURRENT_TIME=$(date -u +'%Y-%m-%dT%H:%M:%SZ')
-          
-          # 通过 PATCH 请求更新 id=260930 的 created_at 字段，产生真实 Write IO
-          UPDATE_RESPONSE=$(curl -sS -i -X PATCH "${CLEAN_URL}/rest/v1/keepaliveuser?id=eq.260930" \
-            -H "apikey: ${{ secrets.SUPABASE_ANON_KEY }}" \
-            -H "Authorization: Bearer ${{ secrets.SUPABASE_ANON_KEY }}" \
-            -H "Content-Type: application/json" \
-            -H "Prefer: return=minimal" \
-            -d "{\"created_at\": \"$CURRENT_TIME\"}")
-          
-          echo "更新请求时间戳: $CURRENT_TIME"
-          
-          
-          echo "=================== 2. 执行读操作 (GET 查询校验) ==================="
-          # 发起 GET 请求查询 id=eq.260930 的记录
-          GET_RESPONSE=$(curl -sS -X GET "${CLEAN_URL}/rest/v1/keepaliveuser?id=eq.260930&select=id,created_at" \
-            -H "apikey: ${{ secrets.SUPABASE_ANON_KEY }}" \
-            -H "Authorization: Bearer ${{ secrets.SUPABASE_ANON_KEY }}" \
-            -H "Range: 0-0")
-          
-          echo "API 返回结果: $GET_RESPONSE"
-          
-          # 3. 使用 jq 解析 JSON 数据
-          FETCHED_ID=$(echo "$GET_RESPONSE" | jq -r '.[0].id // empty')
-          FETCHED_TIME=$(echo "$GET_RESPONSE" | jq -r '.[0].created_at // empty')
-          
-          echo "=================== 3. 校验读写结果 ==================="
-          if [ "$FETCHED_ID" = "260930" ]; then
-            echo "✅ 读写双向验证成功！"
-            echo "   - 目标 ID: $FETCHED_ID"
-            echo "   - 最新时间戳: $FETCHED_TIME"
-            echo "✅ Supabase 保持活跃状态！"
-          else
-            echo "❌ 校验失败：未能查找到 ID 为 260930 的记录！"
-            echo "请检查："
-            echo "1. keepaliveuser 表中 ID 260930 是否被误删；"
-            echo "2. 是否在 Supabase 控制台中给 anon 角色赋予了该表的 SELECT 和 UPDATE 权限（RLS 策略）；"
-            echo "3. Supabase 项目当前是否处于 Pause 状态。"
+          FAILED=0
+
+          for item in "${TARGETS[@]}"; do
+            # 解析出对应的变量
+            IFS=';' read -r RAW_URL ANON_KEY TARGET_ID <<< "$item"
+            
+            # 校验密钥是否存在，避免未配置时报错
+            if [ -z "$RAW_URL" ] || [ -z "$ANON_KEY" ]; then
+              echo "⚠️ 发现未配置的数据库密钥，跳过..."
+              continue
+            fi
+
+            CLEAN_URL="${RAW_URL%/}"
+            echo "========================================================"
+            echo "🔍 正在处理目标数据库 ID: $TARGET_ID (URL: $CLEAN_URL)"
+            echo "========================================================"
+
+            echo "--- 1. 执行写操作 (UPDATE 时间戳) ---"
+            UPDATE_RESPONSE=$(curl -sS -i -X PATCH "${CLEAN_URL}/rest/v1/keepaliveuser?id=eq.${TARGET_ID}" \
+              -H "apikey: ${ANON_KEY}" \
+              -H "Authorization: Bearer ${ANON_KEY}" \
+              -H "Content-Type: application/json" \
+              -H "Prefer: return=minimal" \
+              -d "{\"created_at\": \"$CURRENT_TIME\"}")
+            
+            echo "更新请求时间戳: $CURRENT_TIME"
+
+            echo "--- 2. 执行读操作 (GET 查询校验) ---"
+            GET_RESPONSE=$(curl -sS -X GET "${CLEAN_URL}/rest/v1/keepaliveuser?id=eq.${TARGET_ID}&select=id,created_at" \
+              -H "apikey: ${ANON_KEY}" \
+              -H "Authorization: Bearer ${ANON_KEY}" \
+              -H "Range: 0-0")
+            
+            echo "API 返回结果: $GET_RESPONSE"
+
+            # 3. 使用 jq 解析 JSON 数据
+            FETCHED_ID=$(echo "$GET_RESPONSE" | jq -r '.[0].id // empty')
+            FETCHED_TIME=$(echo "$GET_RESPONSE" | jq -r '.[0].created_at // empty')
+
+            echo "--- 3. 校验读写结果 ---"
+            if [ "$FETCHED_ID" = "$TARGET_ID" ]; then
+              echo "✅ [ID: $TARGET_ID] 读写双向验证成功！最新时间戳: $FETCHED_TIME"
+            else
+              echo "❌ [ID: $TARGET_ID] 校验失败：未能查找到对应记录！"
+              FAILED=1
+            fi
+            echo ""
+          done
+
+          # 如果有任意一个库保活失败，则让整个 Workflow 报错退出
+          if [ "$FAILED" -ne 0 ]; then
+            echo "❌ 部分数据库保活校验未通过，请检查日志。"
             exit 1
+          else
+            echo "🎉 所有 Supabase 数据库保活检查全部通过！"
           fi
